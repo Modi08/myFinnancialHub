@@ -4,10 +4,11 @@ import jwt
 import requests
 import traceback
 import functions_framework
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from google.cloud import firestore
 
 from rules import classify_transaction
-from sheetClient import get_sheet
+from firestore_client import get_db
 
 APP_ID = os.environ.get("EB_APP_ID")
 ACCOUNT_ID = os.environ.get("EB_ACCOUNT_ID")
@@ -26,46 +27,89 @@ def get_jwt():
 @functions_framework.http
 def sync_revolut(request):
     try:
-        # 1. Fetch recent transactions (last 3 days to capture clearing delays)
+        # 1. Fetch exactly 8 hours worth of data using ISO-8601 formatting
         token = get_jwt()
-        date_from = (datetime.utcnow() - timedelta(days=3)).strftime("%Y-%m-%d")
+        eight_hours_ago = datetime.now(timezone.utc) - timedelta(days=1)
+        date_from = eight_hours_ago.strftime("%Y-%m-%d")
+        
         url = f"https://api.enablebanking.com/accounts/{ACCOUNT_ID}/transactions?date_from={date_from}"
         res = requests.get(url, headers={"Authorization": f"Bearer {token}"})
         res.raise_for_status()
         transactions = res.json().get("transactions", [])
+        print(f"Retrieved {len(transactions)} transactions, {transactions[:3]}...")  # Log first 3 for debugging
+        db = get_db()
+        batch = db.batch()
+        collection_ref = db.collection("transactions")
+        
+        # 2. Duplicate Check: Pull only transactions from the last 3 hours (Numeric - Seconds)
+        three_hours_ago = datetime.now(timezone.utc) - timedelta(hours=3)
+        three_hours_ago_sec = int(three_hours_ago.timestamp())
+        
+        recent_docs = collection_ref.where("timestamp", ">=", three_hours_ago_sec).stream()
+        existing_recent_ids = {doc.id for doc in recent_docs}
 
-        # 2. Access Google Sheet
-        sheet = get_sheet()
-        existing_ids = set(sheet.col_values(1))
-        if not existing_ids:
-            headers = ["Transaction ID", "Date", "Party", "Amount", "Currency", "Category", "Asset Note"]
-            sheet.append_row(headers)
-            existing_ids.add("Transaction ID")
+        sync_count = 0
 
-        # 3. Classify and collect new entries
-        new_rows = []
         for tx in transactions:
             tx_id = tx.get("entry_reference") or tx.get("transaction_id")
-            if tx_id and tx_id not in existing_ids:
-                date = tx.get("booking_date") or tx.get("value_date", "")
-                raw_amount = float(tx.get("transaction_amount", {}).get("amount", 0))
-                currency = tx.get("transaction_amount", {}).get("currency", "EUR")
-                is_credit = tx.get("credit_debit_indicator") == "CRDT"
+            
+            # Skip invalid IDs or transactions we already logged in the last 3 hours
+            if not tx_id or tx_id in existing_recent_ids:
+                continue
+                
+            # 3. Extract and parse Timestamp 
+            raw_time_str = (
+                tx.get("booking_date_time") 
+                or tx.get("value_date_time") 
+                or tx.get("booking_date") 
+                or tx.get("value_date", "")
+            )
+            
+            try:
+                # Convert the ISO string into a timezone-aware Python datetime
+                tx_timestamp = datetime.fromisoformat(raw_time_str.replace("Z", "+00:00"))
+            except (ValueError, TypeError):
+                # Fallback to current time if the bank's time format is unreadable
+                tx_timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-                remittance = tx.get("remittance_information", [""])
-                party = (
-                    tx.get("creditor", {}).get("name")
-                    or tx.get("debtor", {}).get("name")
-                    or (remittance[0] if remittance else "Unknown")
-                )
+            raw_amount = float(tx.get("transaction_amount", {}).get("amount", 0))
+            currency = tx.get("transaction_amount", {}).get("currency", "EUR")
+            is_credit = tx.get("credit_debit_indicator") == "CRDT"
 
-                category, signed_amount, note = classify_transaction(party, raw_amount, is_credit)
-                new_rows.append([tx_id, date, party, signed_amount, currency, category, note])
-                existing_ids.add(tx_id)
+            remittance = tx.get("remittance_information", [""])
+            party = (
+                tx.get("creditor", {}).get("name")
+                or tx.get("debtor", {}).get("name")
+                or (remittance[0] if remittance else "Unknown")
+            )
 
-        if new_rows:
-            sheet.append_rows(new_rows, value_input_option="USER_ENTERED")
-            return f"Synced {len(new_rows)} transactions.", 200
+            category, signed_amount, note = classify_transaction(party, raw_amount, is_credit)
+
+            doc_ref = collection_ref.document(tx_id)
+            
+            # Write the structured document
+            batch.set(doc_ref, {
+                "timestamp":  tx_timestamp,
+                "party": party,
+                "amount": signed_amount,
+                "currency": currency,
+                "category": category,
+                "asset_note": note,
+                "raw_amount": raw_amount,
+                "is_credit": is_credit
+            }, merge=True)
+            
+            sync_count += 1
+            
+            # Firestore batch limit is 500. Automatically commit if breached.
+            if sync_count % 400 == 0:
+                batch.commit()
+                batch = db.batch()
+
+        # Commit any remaining rows
+        if sync_count > 0 or (sync_count % 400 != 0 and sync_count > 400):
+            batch.commit()
+            return f"Synced {sync_count} transactions to Firestore.", 200
 
         return "No new transactions found.", 200
 

@@ -16,6 +16,27 @@ provider "google" {
   region      = var.region
 }
 
+# Enable Firestore API
+resource "google_project_service" "firestore" {
+  service            = "firestore.googleapis.com"
+  disable_on_destroy = false
+}
+
+# Create Firestore Database (Native mode)
+resource "google_firestore_database" "database" {
+  name        = "personal-records-store"
+  location_id = var.region
+  type        = "FIRESTORE_NATIVE"
+  depends_on  = [google_project_service.firestore]
+}
+
+# Grant Service Account access to Firestore
+resource "google_project_iam_member" "firestore_user" {
+  project = var.project_id
+  role    = "roles/datastore.user"
+  member  = "serviceAccount:${google_service_account.sync_sa.email}"
+}
+
 # 1. Zip local function source
 data "archive_file" "function_zip" {
   type        = "zip"

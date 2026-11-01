@@ -28,3 +28,5 @@ Thumbs.db
 # Ignore all log and zip files
 *.log
 *.zip
+
+*.pem
