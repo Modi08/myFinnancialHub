@@ -123,3 +123,56 @@ output "service_account_email" {
   value       = google_service_account.sync_sa.email
   description = "Share your Google Sheet with this email address."
 }
+
+# 1. Zip the new local function source
+data "archive_file" "new_function_zip" {
+  type        = "zip"
+  source_dir  = "${path.module}/../googleWalletLoggingFunction"
+  output_path = "${path.module}/googleWalletLoggingFunction.zip"
+}
+
+# 2. Upload the zipped code to your existing Cloud Storage bucket
+resource "google_storage_bucket_object" "new_source_zip" {
+  name   = "new-source-${data.archive_file.new_function_zip.output_md5}.zip"
+  bucket = google_storage_bucket.source_bucket.name
+  source = data.archive_file.new_function_zip.output_path
+}
+
+# 3. Create the Cloud Run Function (2nd Gen)
+resource "google_cloudfunctions2_function" "googlewallet_function" {
+  name        = "googlewallet-logging-function"
+  location    = var.region
+  description = "A new HTTPS Cloud Run function"
+
+  build_config {
+    runtime     = "python311"
+    entry_point = "googlewallet_logging_function" # Must match the def name in main.py
+    source {
+      storage_source {
+        bucket = google_storage_bucket.source_bucket.name
+        object = google_storage_bucket_object.new_source_zip.name
+      }
+    }
+  }
+
+  service_config {
+    max_instance_count = 1
+    timeout_seconds    = 60
+    available_memory   = "256M"
+  }
+}
+
+# 4. Make the endpoint publicly accessible (Optional)
+# If you want it restricted like your bank function, change "allUsers" to your service account email.
+resource "google_cloud_run_service_iam_member" "new_invoker" {
+  location = google_cloudfunctions2_function.googlewallet_function.location
+  service  = google_cloudfunctions2_function.googlewallet_function.name
+  role     = "roles/run.invoker"
+  member   = "allUsers" 
+}
+
+# 5. Output the HTTPS URL so you can easily call it
+output "new_function_url" {
+  value       = google_cloudfunctions2_function.googlewallet_function.service_config[0].uri
+  description = "The HTTPS trigger URL for the new function"
+}
