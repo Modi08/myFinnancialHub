@@ -5,7 +5,6 @@ import requests
 import traceback
 import functions_framework
 from datetime import datetime, timedelta, timezone
-from google.cloud import firestore
 
 from rules import classify_transaction
 from firestore_client import get_db
@@ -65,12 +64,8 @@ def sync_revolut(request):
                 or tx.get("value_date", "")
             )
             
-            try:
-                # Convert the ISO string into a timezone-aware Python datetime
-                tx_timestamp = datetime.fromisoformat(raw_time_str.replace("Z", "+00:00"))
-            except (ValueError, TypeError):
-                # Fallback to current time if the bank's time format is unreadable
-                tx_timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            tx_timestamp = datetime.fromisoformat(raw_time_str.replace("Z", "+00:00"))
+
 
             raw_amount = float(tx.get("transaction_amount", {}).get("amount", 0))
             currency = tx.get("transaction_amount", {}).get("currency", "EUR")
