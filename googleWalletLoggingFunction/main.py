@@ -27,7 +27,7 @@ def googlewallet_logging_function(request):
             tzinfo=timezone.utc,
         )
 
-        doc_ref = db.collection("transactions").document(f"{party}{processedAmount}")
+        doc_ref = db.collection("transactions").document(f"{party}|{processedAmount}")
         doc_ref.set(
             {
                 "party": party,

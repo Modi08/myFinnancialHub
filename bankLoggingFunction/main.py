@@ -23,49 +23,68 @@ def get_jwt():
     }
     return jwt.encode(payload, PEM_KEY.encode("utf-8"), algorithm="RS256", headers={"kid": APP_ID})
 
+def find_matching_wallet_doc(wallet_docs, party, signed_amount):
+    """Find and pop a matching Google Wallet stub by amount and party name."""
+    target_party = party.strip().lower()
+    target_amount = round(float(signed_amount), 2)
+
+    # 1. Exact party + amount match
+    for i, entry in enumerate(wallet_docs):
+        w_party = str(entry["data"].get("party", "")).strip().lower()
+        w_amount = round(float(entry["data"].get("amount", 0)), 2)
+        if w_amount == target_amount and w_party == target_party:
+            return wallet_docs.pop(i)
+
+    # 2. Fallback: exact amount + substring party match (handles bank suffixes like "STORE #123")
+    for i, entry in enumerate(wallet_docs):
+        w_party = str(entry["data"].get("party", "")).strip().lower()
+        w_amount = round(float(entry["data"].get("amount", 0)), 2)
+        if w_amount == target_amount and w_party and (w_party in target_party or target_party in w_party):
+            return wallet_docs.pop(i)
+
+    return None
+
 @functions_framework.http
 def sync_revolut(request):
     try:
-        # 1. Fetch exactly 8 hours worth of data using ISO-8601 formatting
+        # 1. Fetch transactions from the last day
         token = get_jwt()
-        eight_hours_ago = datetime.now(timezone.utc) - timedelta(days=1)
-        date_from = eight_hours_ago.strftime("%Y-%m-%d")
-        
+        one_day_ago = datetime.now(timezone.utc) - timedelta(days=1)
+        date_from = one_day_ago.strftime("%Y-%m-%d")
+
         url = f"https://api.enablebanking.com/accounts/{ACCOUNT_ID}/transactions?date_from={date_from}"
         res = requests.get(url, headers={"Authorization": f"Bearer {token}"})
         res.raise_for_status()
         transactions = res.json().get("transactions", [])
-        print(f"Retrieved {len(transactions)} transactions, {transactions[:3]}...")  # Log first 3 for debugging
+        print(f"Retrieved {len(transactions)} transactions, {transactions[:3]}...")
+
         db = get_db()
         batch = db.batch()
         collection_ref = db.collection("transactions")
-        
-        # 2. Duplicate Check: Pull only transactions from the last 3 hours (Numeric - Seconds)
-        three_hours_ago = datetime.now(timezone.utc) - timedelta(hours=3)
-        three_hours_ago_sec = int(three_hours_ago.timestamp())
-        
-        recent_docs = collection_ref.where("timestamp", ">=", three_hours_ago_sec).stream()
-        existing_recent_ids = {doc.id for doc in recent_docs}
+
+        # 2. Pull Firestore logs from the last 6 hours
+        six_hours_ago = datetime.now(timezone.utc) - timedelta(hours=6)
+        recent_docs = collection_ref.where("timestamp", ">=", six_hours_ago).stream()
+
+        existing_recent_ids = set()
+        wallet_docs = []
+
+        for doc in recent_docs:
+            # Wallet stubs use "party|Amount" as their document ID
+            if "|" in doc.id:
+                wallet_docs.append({"ref": doc.reference, "data": doc.to_dict()})
+            else:
+                existing_recent_ids.add(doc.id)
 
         sync_count = 0
+        op_count = 0
 
         for tx in transactions:
             tx_id = tx.get("entry_reference") or tx.get("transaction_id")
-            
-            # Skip invalid IDs or transactions we already logged in the last 3 hours
+
+            # Skip invalid IDs or transactions already synced under their bank tx_id
             if not tx_id or tx_id in existing_recent_ids:
                 continue
-                
-            # 3. Extract and parse Timestamp 
-            raw_time_str = (
-                tx.get("booking_date_time") 
-                or tx.get("value_date_time") 
-                or tx.get("booking_date") 
-                or tx.get("value_date", "")
-            )
-            
-            tx_timestamp = datetime.fromisoformat(raw_time_str.replace("Z", "+00:00"))
-
 
             raw_amount = float(tx.get("transaction_amount", {}).get("amount", 0))
             currency = tx.get("transaction_amount", {}).get("currency", "EUR")
@@ -80,11 +99,8 @@ def sync_revolut(request):
 
             category, signed_amount, note = classify_transaction(party, raw_amount, is_credit)
 
-            doc_ref = collection_ref.document(tx_id)
-            
-            # Write the structured document
-            batch.set(doc_ref, {
-                "timestamp":  tx_timestamp,
+            # 3. Build bank payload and merge with matching Google Wallet entry if found
+            doc_data = {
                 "party": party,
                 "amount": signed_amount,
                 "currency": currency,
@@ -92,17 +108,32 @@ def sync_revolut(request):
                 "asset_note": note,
                 "raw_amount": raw_amount,
                 "is_credit": is_credit
-            }, merge=True)
-            
+            }
+
+            matched_wallet = find_matching_wallet_doc(wallet_docs, party, signed_amount)
+            if matched_wallet:
+                w_data = matched_wallet["data"]
+                if "timestamp" in w_data:
+                    doc_data["timestamp"] = w_data["timestamp"]
+                if "location" in w_data:
+                    doc_data["location"] = w_data["location"]
+
+                # Delete the old "party|Amount" document so only the tx_id document remains
+                batch.delete(matched_wallet["ref"])
+                op_count += 1
+
+            doc_ref = collection_ref.document(tx_id)
+            batch.set(doc_ref, doc_data, merge=True)
+            op_count += 1
             sync_count += 1
-            
-            # Firestore batch limit is 500. Automatically commit if breached.
-            if sync_count % 400 == 0:
+
+            # Firestore batch limit is 500 operations (set + delete = 2 ops)
+            if op_count >= 400:
                 batch.commit()
                 batch = db.batch()
+                op_count = 0
 
-        # Commit any remaining rows
-        if sync_count > 0 or (sync_count % 400 != 0 and sync_count > 400):
+        if op_count > 0:
             batch.commit()
             return f"Synced {sync_count} transactions to Firestore.", 200
 
