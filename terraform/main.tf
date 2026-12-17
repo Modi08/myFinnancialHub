@@ -176,3 +176,150 @@ output "new_function_url" {
   value       = google_cloudfunctions2_function.googlewallet_function.service_config[0].uri
   description = "The HTTPS trigger URL for the new function"
 }
+
+# ==========================================
+# BigQuery & Location Logging Function
+# ==========================================
+
+# 1. Enable BigQuery API
+resource "google_project_service" "bigquery" {
+  service            = "bigquery.googleapis.com"
+  disable_on_destroy = false
+}
+
+# 2. Dedicated Service Account for Location Ingestion
+resource "google_service_account" "location_sa" {
+  account_id   = "location-logger-sa"
+  display_name = "Location Logger Service Account"
+}
+
+# 3. Create BigQuery Dataset
+resource "google_bigquery_dataset" "location_dataset" {
+  dataset_id  = "location_tracking"
+  description = "Stores daily Tasker GPS and activity recognition logs"
+  location    = var.region
+  depends_on  = [google_project_service.bigquery]
+}
+
+# 4. Create BigQuery Table (Partitioned by ingestion date)
+resource "google_bigquery_table" "raw_location_logs" {
+  dataset_id          = google_bigquery_dataset.location_dataset.dataset_id
+  table_id            = "raw_logs"
+  deletion_protection = false # Set to true once you have production data you want to protect
+
+  time_partitioning {
+    type  = "DAY"
+    field = "ingested_at"
+  }
+
+  schema = jsonencode([
+    {
+      name        = "timestamp"
+      type        = "STRING"
+      mode        = "NULLABLE"
+      description = "Raw %DATE %TIME string recorded by Tasker"
+    },
+    {
+      name        = "ingested_at"
+      type        = "TIMESTAMP"
+      mode        = "REQUIRED"
+      description = "UTC timestamp when the batch was loaded into BigQuery"
+    },
+    {
+      name = "latitude"
+      type = "FLOAT"
+      mode = "NULLABLE"
+    },
+    {
+      name = "longitude"
+      type = "FLOAT"
+      mode = "NULLABLE"
+    },
+    {
+      name = "accuracy"
+      type = "FLOAT"
+      mode = "NULLABLE"
+    },
+    {
+      name = "activity"
+      type = "STRING"
+      mode = "NULLABLE"
+    }
+  ])
+}
+
+# 5. Grant Service Account BigQuery Permissions
+# Needed to run batch load jobs in the project
+resource "google_project_iam_member" "location_bq_job_user" {
+  project = var.project_id
+  role    = "roles/bigquery.jobUser"
+  member  = "serviceAccount:${google_service_account.location_sa.email}"
+}
+
+# Needed to append data into the location_tracking dataset
+resource "google_bigquery_dataset_iam_member" "location_bq_data_editor" {
+  dataset_id = google_bigquery_dataset.location_dataset.dataset_id
+  role       = "roles/bigquery.dataEditor"
+  member     = "serviceAccount:${google_service_account.location_sa.email}"
+}
+
+# 6. Zip the local location logging function source
+data "archive_file" "location_function_zip" {
+  type        = "zip"
+  source_dir  = "${path.module}/../locationLoggingFunction"
+  output_path = "${path.module}/locationLoggingFunction.zip"
+}
+
+# 7. Upload the zipped code to your existing Cloud Storage bucket
+resource "google_storage_bucket_object" "location_source_zip" {
+  name   = "location-source-${data.archive_file.location_function_zip.output_md5}.zip"
+  bucket = google_storage_bucket.source_bucket.name
+  source = data.archive_file.location_function_zip.output_path
+}
+
+# 8. Create the Cloud Run Function (2nd Gen)
+resource "google_cloudfunctions2_function" "location_logging_function" {
+  name        = "location-logging-function"
+  location    = var.region
+  description = "Receives daily NDJSON location payloads from Tasker and loads them into BigQuery"
+
+  build_config {
+    runtime     = "python311"
+    entry_point = "log_location_request"
+    source {
+      storage_source {
+        bucket = google_storage_bucket.source_bucket.name
+        object = google_storage_bucket_object.location_source_zip.name
+      }
+    }
+  }
+
+  service_config {
+    min_instance_count               = 0
+    max_instance_count               = 1
+    max_instance_request_concurrency = 1
+    timeout_seconds                  = 60
+    available_memory      = "512M"
+    service_account_email = google_service_account.location_sa.email
+
+    environment_variables = {
+      PROJECT_ID = var.project_id
+      BQ_DATASET = google_bigquery_dataset.location_dataset.dataset_id
+      BQ_TABLE   = google_bigquery_table.raw_location_logs.table_id
+    }
+  }
+}
+
+# 9. Allow Tasker to call the HTTPS endpoint
+resource "google_cloud_run_service_iam_member" "location_invoker" {
+  location = google_cloudfunctions2_function.location_logging_function.location
+  service  = google_cloudfunctions2_function.location_logging_function.name
+  role     = "roles/run.invoker"
+  member   = "allUsers"
+}
+
+# 10. Output the HTTPS URL to paste into Tasker
+output "location_function_url" {
+  value       = google_cloudfunctions2_function.location_logging_function.service_config[0].uri
+  description = "The HTTPS trigger URL for the Tasker location logger"
+}

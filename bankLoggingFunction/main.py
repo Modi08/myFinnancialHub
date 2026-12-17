@@ -71,10 +71,12 @@ def sync_revolut(request):
 
         for doc in recent_docs:
             # Wallet stubs use "party|Amount" as their document ID
-            if "|" in doc.id:
+            print(doc.id)
+            if "@" in doc.id:
                 wallet_docs.append({"ref": doc.reference, "data": doc.to_dict()})
             else:
                 existing_recent_ids.add(doc.id)
+        print(wallet_docs)
 
         sync_count = 0
         op_count = 0

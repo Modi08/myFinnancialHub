@@ -6,8 +6,16 @@ from datetime import datetime, timezone
 @functions_framework.http
 def googlewallet_logging_function(request):
     request_json = request.get_json(silent=True)
-    app = request_json.get("app")
-    card = request_json.get("text").split(" ")[2]
+    if request_json is None:
+        print("Request JSON(None):", request_json)
+        return str(request_json), 201
+    
+
+    try:
+        app = request_json.get("app")
+        card = request_json.get("text").split(" ")[2]
+    except IndexError:
+        print(request_json.get("text"))
     
 
     db = firestore.Client(project="houseautomations", database="personal-records-store")
@@ -27,7 +35,7 @@ def googlewallet_logging_function(request):
             tzinfo=timezone.utc,
         )
 
-        doc_ref = db.collection("transactions").document(f"{party}|{processedAmount}")
+        doc_ref = db.collection("transactions").document(f"{party}@{processedAmount}")
         doc_ref.set(
             {
                 "party": party,
