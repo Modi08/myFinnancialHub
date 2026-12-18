@@ -27,6 +27,7 @@ def log_location_request(request):
     if not raw_body:
         return ("Empty payload, nothing to load", 200)
 
+    print(raw_body)
     table_ref = f"{os.environ['PROJECT_ID']}.{os.environ['BQ_DATASET']}.{os.environ['BQ_TABLE']}"
     ingested_at = datetime.now(timezone.utc).isoformat()
     rows_to_load = []
@@ -47,7 +48,7 @@ def log_location_request(request):
             idx = end_idx
             if isinstance(record, dict):
                 rows_to_load.append({
-                    "timestamp": str(record.get("timestamp", "")),
+                    "timestamp": datetime.fromtimestamp(int(record.get("timestamp", ""))).strftime("%d-%m-%Y %H.%M"),
                     "ingested_at": ingested_at,
                     "latitude": _safe_float(record.get("latitude")),
                     "longitude": _safe_float(record.get("longitude")),
